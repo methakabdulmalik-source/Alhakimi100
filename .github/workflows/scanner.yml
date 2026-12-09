@@ -1,7 +1,17 @@
-name: Alhakimi100 - RSI6 Market Test
+name: Alhakimi100 - RSI6 V1.1 Diagnostics
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'sample first; market after sample; stability after market'
+        type: choice
+        options: [sample, market, stability]
+        default: sample
+      strict_boundary:
+        description: 'Confirm previous candle through REST at hour transition'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,56 +26,71 @@ jobs:
     timeout-minutes: 110
     env:
       PYTHONUNBUFFERED: '1'
-      STRICT_BOUNDARY: '0'
+      STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
       TELEGRAM_BOT_TOKEN: ''
       TELEGRAM_CHAT_ID: ''
       TELEGRAM_VIP_CHAT_ID: ''
-
+      TEST_MODE: ${{ inputs.mode }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-
       - name: Install dependency
         run: python -m pip install 'aiohttp>=3.10,<4'
-
       - name: Verify scanner and run self-tests
         run: |
           python -m py_compile scanner.py
           STRICT_BOUNDARY=0 python scanner.py --self-test
           STRICT_BOUNDARY=1 python scanner.py --self-test
-
-      - name: Live BingX market test (90 minutes)
+      - name: Live BingX diagnostic
         shell: bash
         run: |
+          case "$TEST_MODE" in
+            sample) export SCAN_SAMPLE=1; duration=3m ;;
+            market) export SCAN_SAMPLE=0; duration=20m ;;
+            stability) export SCAN_SAMPLE=0; duration=90m ;;
+            *) exit 2 ;;
+          esac
           set +e
-          timeout --kill-after=20s 90m python -u scanner.py 2>&1 | tee scanner.log
+          timeout --kill-after=20s "$duration" python -u scanner.py 2>&1 | tee scanner.log
           codes=("${PIPESTATUS[@]}")
           set -e
-          if [[ "${codes[0]}" != 124 || "${codes[1]}" != 0 ]]; then
-            echo "Unexpected scanner exit: ${codes[*]}"
-            exit 1
+          if [[ "${codes[1]}" != 0 ]]; then exit 1; fi
+          if [[ "$TEST_MODE" == sample ]]; then
+            [[ "${codes[0]}" == 0 ]] || exit 1
+            grep -q 'LIVE_GATE PASS' scanner.log || exit 1
+          else
+            [[ "${codes[0]}" == 124 ]] || exit 1
+            python - <<'PY'
+          import re
+          from pathlib import Path
+          s = Path('scanner.log').read_text()
+          rows = re.findall(r'PROGRESS ready=(\d+)/(\d+) quarantined=(\d+)', s)
+          assert len(rows) >= 3, 'Missing progress samples'
+          for r, n, q in rows[-3:]:
+              r,n,q = map(int,(r,n,q))
+              assert n > q and r/(n-q) >= .95, 'Final live coverage below 95%'
+          assert 'LIVE_GATE PASS' in s, 'No sustained readiness gate'
+          print('Coverage gate passed; RSI parity and rollover acceptance still pending')
+          PY
           fi
-          grep -Eq 'PROGRESS ready=[1-9][0-9]*/' scanner.log || {
-            echo 'No positive live readiness observed.'
-            exit 1
-          }
-          echo '90-minute observation completed; full acceptance is pending.'
           echo '--- Latest progress ---'
           grep 'PROGRESS ready=' scanner.log | tail -5
+          echo '--- Latest WebSocket statistics ---'
+          grep 'WS_STATS' scanner.log | tail -5
           echo '--- Inferred WebSocket rollovers ---'
           grep -c 'ROLLOVER ' scanner.log || true
           echo '--- Quarantined contracts ---'
           grep 'QUARANTINED ' scanner.log || true
-
       - name: Upload scanner log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: alhakimi100-scanner-log
+          name: alhakimi100-v1.1-${{ inputs.mode }}-log
           path: scanner.log
-          if-no-files-found: ignore
+          if-no-files-found: warn
