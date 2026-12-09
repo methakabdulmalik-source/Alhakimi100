@@ -1,0 +1,71 @@
+name: Alhakimi100 - RSI6 Market Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alhakimi100-scanner
+  cancel-in-progress: false
+
+jobs:
+  scanner-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    env:
+      PYTHONUNBUFFERED: '1'
+      STRICT_BOUNDARY: '0'
+      TELEGRAM_BOT_TOKEN: ''
+      TELEGRAM_CHAT_ID: ''
+      TELEGRAM_VIP_CHAT_ID: ''
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependency
+        run: python -m pip install 'aiohttp>=3.10,<4'
+
+      - name: Verify scanner and run self-tests
+        run: |
+          python -m py_compile scanner.py
+          STRICT_BOUNDARY=0 python scanner.py --self-test
+          STRICT_BOUNDARY=1 python scanner.py --self-test
+
+      - name: Live BingX market test (90 minutes)
+        shell: bash
+        run: |
+          set +e
+          timeout --kill-after=20s 90m python -u scanner.py 2>&1 | tee scanner.log
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          if [[ "${codes[0]}" != 124 || "${codes[1]}" != 0 ]]; then
+            echo "Unexpected scanner exit: ${codes[*]}"
+            exit 1
+          fi
+          grep -Eq 'PROGRESS ready=[1-9][0-9]*/' scanner.log || {
+            echo 'No positive live readiness observed.'
+            exit 1
+          }
+          echo '90-minute observation completed; full acceptance is pending.'
+          echo '--- Latest progress ---'
+          grep 'PROGRESS ready=' scanner.log | tail -5
+          echo '--- Inferred WebSocket rollovers ---'
+          grep -c 'ROLLOVER ' scanner.log || true
+          echo '--- Quarantined contracts ---'
+          grep 'QUARANTINED ' scanner.log || true
+
+      - name: Upload scanner log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: alhakimi100-scanner-log
+          path: scanner.log
+          if-no-files-found: ignore
