@@ -7,6 +7,7 @@ import os
 import sys
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 
@@ -20,6 +21,9 @@ MIN_HISTORY = 100
 HISTORY = 250
 MIN_AGE_DAYS = 7
 GROUP = 25
+SAMPLE = os.getenv('SCAN_SAMPLE', '0') == '1'
+FRESH_MS = 90_000
+MIN_COVERAGE = 0.95
 STRICT = os.getenv('STRICT_BOUNDARY', '0') == '1'
 EXCLUDED = set('ICEBERG NAIWA BTR CLANKER ALM AWE SWARMS STRN'.split())
 EXCLUDED = {s + '-USDT' for s in EXCLUDED}
@@ -44,6 +48,22 @@ def positive(v):
     if not math.isfinite(v) or v <= 0:
         raise ValueError('invalid price')
     return v
+
+
+def parse_klines(data):
+    # Linear swap list uses T=start. Nested K uses t=start, T=end.
+    if isinstance(data, list):
+        items = [(k, 'T' if 'T' in k else 't') for k in data]
+    elif isinstance(data, dict) and isinstance(data.get('K'), dict):
+        items = [(data['K'], 't')]
+    elif isinstance(data, dict):
+        items = [(data, 't' if 't' in data else 'T')]
+    else:
+        raise ValueError('unknown kline envelope')
+    rows = [(int(k[key]), positive(k['c'])) for k, key in items]
+    if not rows or any(t % H or t <= 0 for t, _ in rows):
+        raise ValueError('empty or unaligned kline timestamp')
+    return sorted(rows)
 
 
 def advance(g, l, old, new):
@@ -82,6 +102,8 @@ class State:
     source: str = 'REST'
     continuity: bool = False
     failures: int = 0
+    last_kline: int = 0
+    last_event: int = 0
 
     def load(self, rows):
         self.rows = rows[-HISTORY:]
@@ -113,6 +135,11 @@ class Scanner:
             [os.getenv('TELEGRAM_CHAT_ID', ''), os.getenv('TELEGRAM_VIP_CHAT_ID', '')] if x.strip()))
         self.detected = 0
         self.delivered = 0
+        self.stats = Counter()
+        self.examples = set()
+        self.started = time.monotonic()
+        self.empty_since = None
+        self.good_since = None
 
     async def rest(self, path, **params):
         async with self.rest_lock:
@@ -124,7 +151,7 @@ class Scanner:
                 response.raise_for_status()
                 body = await response.json()
             if str(body.get('code')) != '0':
-                raise RuntimeError('BingX code '+str(body.get('code')))
+                raise RuntimeError('BingX code '+str(body.get('code'))+' msg='+str(body.get('msg', ''))[:180])
             return body['data']
 
     def schedule(self, s, priority=0):
@@ -148,7 +175,11 @@ class Scanner:
                 self.states[s] = State()
         if not self.states:
             raise RuntimeError('No eligible markets')
-        log.info('MARKET eligible=%d strict=%s', len(self.states), STRICT)
+        if SAMPLE:
+            self.states = {s:self.states[s] for s in ('BTC-USDT','ETH-USDT','SOL-USDT','XRP-USDT','ADA-USDT') if s in self.states}
+            if len(self.states) < 3:
+                raise RuntimeError('Insufficient sample markets')
+        log.info('MARKET eligible=%d strict=%s sample=%s', len(self.states), STRICT, SAMPLE)
         for s in self.states:
             self.schedule(s, 10)
 
@@ -191,10 +222,12 @@ class Scanner:
                     st.source = 'REST-TAIL'
                 st.failures = 0
                 log.info('READY %s candles=%d', s, len(rows))
+                if st.connected and st.live[0] == h and now_ms()-st.last_kline <= FRESH_MS:
+                    self.kline(s, *st.live)
             except Exception as e:
                 st.ready = False
                 st.failures += 1
-                log.warning('HISTORY %s attempt=%d error=%s', s, st.failures, type(e).__name__)
+                log.warning('HISTORY %s attempt=%d error=%s detail=%s', s, st.failures, type(e).__name__, str(e)[:220])
                 if st.failures >= 3:
                     st.quarantine = True
                     log.warning('QUARANTINED %s', s)
@@ -211,7 +244,7 @@ class Scanner:
         if st.quarantine or t % H or t > hour():
             return
         if st.rows and t < hour():
-            if t == st.rows[-1][0] and st.rows[-1][1] != p:
+            if t == st.rows[-1][0] and st.source == 'WS-INFERRED' and st.rows[-1][1] != p:
                 st.ready = False
                 st.continuity = False
                 self.schedule(s)
@@ -257,6 +290,52 @@ class Scanner:
         self.alerts.put_nowait((s, direction, p, v, t, stamp, st.source, self.vol.get(s), time.monotonic_ns()))
         log.info('SIGNAL %s %s RSI=%.8f base=%s', s, direction, v, st.source)
 
+    def observe(self, kind, detail):
+        self.stats[kind] += 1
+        if kind not in self.examples:
+            self.examples.add(kind)
+            log.info('WS_SAMPLE %s %s', kind, str(detail)[:350])
+
+    def frame(self, x, active):
+        topic = x.get('dataType', '')
+        s = topic.split('@')[0]
+        if s not in self.states or s not in active:
+            self.observe('unknown', {'keys':list(x), 'topic':topic})
+            return
+        st = self.states[s]
+        if st.quarantine:
+            return
+        data = x.get('data')
+        if topic.endswith('@kline_1h'):
+            rows = parse_klines(data)
+            self.observe('kline_list' if isinstance(data,list) else 'kline_dict', {'topic':topic,'data':data})
+            event = int(x.get('ts') or 0)
+            if event and event < st.last_event:
+                self.stats['out_of_order'] += 1
+                return
+            if event:
+                st.last_event = event
+            for t,p in rows:
+                if t == hour():
+                    if st.last_kline and now_ms()-st.last_kline > FRESH_MS:
+                        st.continuity = False
+                    st.last_kline = now_ms()
+                self.kline(s,t,p)
+        elif topic.endswith('@trade'):
+            trades = data if isinstance(data,list) else [data]
+            if not trades:
+                return
+            for tr in trades:
+                tt = int(tr['T'])
+                th = tt//H*H
+                if (hour()-H <= th <= hour() and
+                    tt >= st.trades.get(th, (0, 0))[0] and tt <= now_ms()+5000):
+                    st.trades[th] = (tt, positive(tr['p']))
+                    st.trades = {k:v for k,v in st.trades.items() if k >= hour()-H}
+            self.observe('trade', {'topic':topic,'data':data})
+        else:
+            self.observe('unknown_topic', topic)
+
     async def socket(self, symbols):
         delay = 1
         while True:
@@ -266,11 +345,16 @@ class Scanner:
             try:
                 async with self.http.ws_connect(WS, heartbeat=25, max_msg_size=8*1024*1024) as ws:
                     ids = {}
+                    active_set = set(active)
+                    self.stats['connections'] += 1
+                    log.info('WS_CONNECTED group=%s symbols=%d', active[0], len(active))
+                    last_market = time.monotonic()
                     for s in active:
                         st = self.states[s]
                         st.connected = True
                         st.continuity = False
                         st.live = (0, 0.0)
+                        st.last_kline = st.last_event = 0
                         st.trades.clear()
                         if st.rows and st.rows[-1][0] != hour()-H:
                             st.ready = False
@@ -279,7 +363,7 @@ class Scanner:
                         for s in active:
                             for topic in ('kline_1h', 'trade'):
                                 i = uuid.uuid4().hex
-                                ids[i] = s
+                                ids[i] = (s, topic)
                                 await ws.send_json({'id':i,'reqType':'sub','dataType':s+'@'+topic})
                                 await asyncio.sleep(0.08)
                     sub = asyncio.create_task(subscribe())
@@ -294,49 +378,41 @@ class Scanner:
                                 raw = m.data
                             else:
                                 break
+                            self.stats['frames'] += 1
+                            if time.monotonic()-last_market > 90:
+                                raise RuntimeError('No valid market frames for 90s')
                             if raw.strip() == 'Ping':
+                                self.stats['ping'] += 1
                                 await ws.send_str('Pong')
                                 continue
                             try:
                                 x = json.loads(raw)
+                                if not isinstance(x, dict):
+                                    raise ValueError('non-object message')
                                 if str(x.get('code', 0)) != '0':
                                     rejected = ids.get(x.get('id'))
-                                    if rejected:
-                                        self.states[rejected].quarantine = True
-                                        self.states[rejected].ready = False
-                                        log.warning('QUARANTINED %s subscription rejected', rejected)
-                                        continue
-                                    raise RuntimeError('subscription or stream rejected')
-                                topic = x.get('dataType', '')
-                                s = topic.split('@')[0]
-                                if s not in self.states or s not in active:
+                                    self.stats['rejected'] += 1
+                                    log.warning('WS_REJECT group=%s subscription=%s code=%s msg=%s', active[0], rejected, x.get('code'), str(x.get('msg',''))[:160])
+                                    # Do not silently quarantine a whole market on transient WS errors.
+                                    raise RuntimeError('subscription rejected')
+                                if x.get('id') in ids and not x.get('data'):
+                                    self.stats['ack'] += 1
                                     continue
-                                st = self.states[s]
-                                if st.quarantine:
-                                    continue
-                                data = x.get('data')
-                                if topic.endswith('@kline_1h') and isinstance(data, dict):
-                                    k = data.get('K')
-                                    if k:
-                                        self.kline(s, int(k['t']), positive(k['c']))
-                                elif topic.endswith('@trade') and isinstance(data, list):
-                                    for tr in data:
-                                        tt = int(tr['T'])
-                                        th = tt//H*H
-                                        if (hour()-H <= th <= hour() and
-                                            tt >= st.trades.get(th, (0, 0))[0] and
-                                            tt <= now_ms()+5000):
-                                            st.trades[th] = (tt, positive(tr['p']))
-                                            st.trades = {k:v for k,v in st.trades.items() if k >= hour()-H}
-                                delay = 1
-                            except (ValueError, KeyError, TypeError) as e:
-                                log.warning('BAD_WS_FRAME %s', type(e).__name__)
-                                raise
+                                before = sum(self.stats[k] for k in ('kline_list','kline_dict','trade'))
+                                self.frame(x, active_set)
+                                if sum(self.stats[k] for k in ('kline_list','kline_dict','trade')) > before:
+                                    last_market = time.monotonic()
+                                    delay = 1
+                            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                                self.stats['bad'] += 1
+                                if self.stats['bad'] <= 10 or self.stats['bad'] % 100 == 0:
+                                    log.warning('BAD_WS_FRAME %s detail=%s raw=%s', type(e).__name__, str(e)[:120], raw[:250])
                     finally:
                         sub.cancel()
                         await asyncio.gather(sub, return_exceptions=True)
             except Exception as e:
-                log.warning('WS_RECONNECT group=%s error=%s', active[0], type(e).__name__)
+                self.stats['reconnect'] += 1
+                log.warning('WS_RECONNECT group=%s error=%s detail=%s', active[0], type(e).__name__, str(e)[:180])
             finally:
                 for s in active:
                     self.states[s].connected = False
@@ -407,25 +483,53 @@ class Scanner:
         while True:
             h = hour()
             for s, st in self.states.items():
+                if st.last_kline and now_ms()-st.last_kline > FRESH_MS:
+                    st.continuity = False
                 if st.ready and st.rows[-1][0] < h-2*H:
                     st.ready = False
                     self.schedule(s)
                 elif st.ready and st.rows[-1][0] != h-H and now_ms()-h > 15000:
                     st.ready = False
                     self.schedule(s)
-            ready = sum(st.ready and st.connected and st.rows[-1][0] == h-H and st.live[0] == h
-                        for st in self.states.values())
+            eligible = sum(not st.quarantine for st in self.states.values())
+            ready = sum(not st.quarantine and st.ready and st.connected and st.rows[-1][0] == h-H and st.live[0] == h
+                        and now_ms()-st.last_kline <= FRESH_MS for st in self.states.values())
             log.info('PROGRESS ready=%d/%d quarantined=%d detected=%d delivered=%d queue=%d',
                 ready, len(self.states), sum(st.quarantine for st in self.states.values()),
                 self.detected, self.delivered, self.jobs.qsize())
+            log.info('WS_STATS frames=%d ack=%d kline_list=%d kline_dict=%d trade=%d bad=%d unknown=%d reconnect=%d rejected=%d eligible=%d',
+                *(self.stats[k] for k in ('frames','ack','kline_list','kline_dict','trade','bad','unknown','reconnect','rejected')), eligible)
+            elapsed = time.monotonic()-self.started
+            if elapsed > 90 and not (self.stats['kline_list'] or self.stats['kline_dict']):
+                raise RuntimeError('FAIL_FAST no parsed kline within 90s')
+            if not any(st.pending for st in self.states.values()):
+                if ready == 0:
+                    if self.empty_since is None: self.empty_since = time.monotonic()
+                    elif time.monotonic()-self.empty_since >= 60:
+                        raise RuntimeError('FAIL_FAST zero readiness after history')
+                else:
+                    self.empty_since = None
+                coverage = ready/eligible if eligible else 0
+                if coverage >= MIN_COVERAGE and self.stats['trade'] and (not SAMPLE or ready == len(self.states)):
+                    if self.good_since is None: self.good_since = time.monotonic()
+                    elif time.monotonic()-self.good_since >= 30:
+                        log.info('LIVE_GATE PASS ready=%d eligible=%d', ready, eligible)
+                        if SAMPLE:
+                            return
+                else:
+                    self.good_since = None
             await asyncio.sleep(10)
 
     async def run(self):
         await self.markets()
         syms = list(self.states)
-        tasks = [self.history_worker(), self.sender(), self.ticker(), self.monitor()]
-        tasks += [self.socket(syms[i:i+GROUP]) for i in range(0, len(syms), GROUP)]
-        await asyncio.gather(*tasks)
+        tasks = [asyncio.create_task(c) for c in (self.history_worker(), self.sender(), self.ticker(), self.monitor())]
+        tasks += [asyncio.create_task(self.socket(syms[i:i+GROUP])) for i in range(0, len(syms), GROUP)]
+        try:
+            await tasks[3]  # monitor is the gate; propagate its failure
+        finally:
+            for task in tasks: task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def self_test():
@@ -443,6 +547,14 @@ def self_test():
     st.roll(250*H, 249)
     assert st.rows[-1] == (250*H, 249)
     assert 0 <= st.value(248) <= 100
+    t0 = 300*H
+    assert parse_klines([{'T':t0,'c':'123'}]) == [(t0,123.)]
+    assert parse_klines({'K':{'t':t0,'T':t0+H-1,'c':'123'}}) == [(t0,123.)]
+    assert parse_klines({'t':t0,'c':'123'}) == [(t0,123.)]
+    for bad in ([], [{'T':t0+1,'c':'123'}], [{'T':t0,'c':'nan'}]):
+        try: parse_klines(bad)
+        except ValueError: pass
+        else: raise AssertionError('invalid kline accepted')
     # Exercise the real scanner state machine without network access.
     global hour, now_ms
     original_hour, original_now = hour, now_ms
@@ -454,11 +566,15 @@ def self_test():
         scan.states['TEST-USDT'] = st = State()
         st.load([(t-(250-i)*H, float(1000+i)) for i in range(250)])
         st.connected = True
-        scan.kline('TEST-USDT', t, 1250)
+        scan.frame({'dataType':'TEST-USDT@kline_1h','data':[{'T':t,'c':'1250'}]}, {'TEST-USDT'})
+        assert st.last_kline == now_ms() and scan.stats['kline_list'] >= 1
         assert scan.alerts.qsize() == 1
         scan.kline('TEST-USDT', t, 1250)
         assert scan.alerts.qsize() == 1
-        st.trades[t] = (t+H-1000, 1250)
+        now_ms = lambda: t+H-500
+        scan.frame({'dataType':'TEST-USDT@trade','data':[{'T':t+H-1000,'p':'1250'}]}, {'TEST-USDT'})
+        assert st.trades[t] == (t+H-1000,1250)
+        now_ms = lambda: t+1000
         t += H
         scan.kline('TEST-USDT', t, 1251)
         if STRICT:
