@@ -1,20 +1,15 @@
-name: Alhakimi100 - Telegram VIP Scanner
+name: Alhakimi100 - RSI6 V1.2.1 VIP 24-7 Scanner
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Select operation mode'
+        description: 'Deploy continuous alerts or run diagnostics without market alerts'
         type: choice
-        options:
-          - telegram_test
-          - telegram_live
-          - sample
-          - market
-          - stability
-        default: telegram_test
+        options: [deploy_24_7, continuous_check, telegram_test, sample, market, stability]
+        default: deploy_24_7
       strict_boundary:
-        description: 'Confirm previous candle through REST'
+        description: 'Require REST at hour transition (slower)'
         type: boolean
         default: false
 
@@ -29,226 +24,197 @@ jobs:
   scanner-test:
     runs-on: ubuntu-latest
     timeout-minutes: 110
-
     env:
       PYTHONUNBUFFERED: '1'
       STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
       TEST_MODE: ${{ inputs.mode }}
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
           persist-credentials: false
-
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-
       - name: Install dependency
         run: python -m pip install 'aiohttp>=3.10,<4'
-
       - name: Verify scanner and run self-tests
         run: |
           python -m py_compile scanner.py
           STRICT_BOUNDARY=0 python scanner.py --self-test
           STRICT_BOUNDARY=1 python scanner.py --self-test
+          echo 'LOCAL_VALIDATION_PASS; live parity and reliability not established'
 
-      - name: Telegram Bot and VIP Test
+      - name: Telegram connection test
         if: ${{ inputs.mode == 'telegram_test' }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
-        run: |
-          python - <<'PY'
-          import os
-          import asyncio
-          import aiohttp
-          import sys
+        run: python -u scanner.py --telegram-test
 
-          async def main():
-              token = os.environ['TELEGRAM_BOT_TOKEN'].strip()
-              personal = os.environ['TELEGRAM_CHAT_ID'].strip()
-              vip = os.environ['TELEGRAM_VIP_CHAT_ID'].strip()
-
-              if not all((token, personal, vip)):
-                  print('FAIL: Missing Telegram secrets')
-                  return False
-
-              if personal == vip:
-                  print('FAIL: Chat IDs must be different')
-                  return False
-
-              url = f'https://api.telegram.org/bot{token}/'
-
-              async with aiohttp.ClientSession(
-                  timeout=aiohttp.ClientTimeout(total=20)
-              ) as session:
-
-                  async def api(method, payload):
-                      async with session.post(
-                          url + method, json=payload
-                      ) as response:
-                          data = await response.json()
-                          if not data.get('ok'):
-                              raise RuntimeError(
-                                  f'Telegram HTTP {response.status}'
-                              )
-                          return data['result']
-
-                  bot = await api('getMe', {})
-                  if bot.get('username', '').lower() != 'alhakimi7_bot':
-                      print('FAIL: Unexpected bot username')
-                      return False
-
-                  async def send(chat, label, expected):
-                      try:
-                          info = await api('getChat', {
-                              'chat_id': chat
-                          })
-
-                          if info.get('type') != expected:
-                              print(label, 'FAIL: Wrong chat type')
-                              return False
-
-                          await api('sendMessage', {
-                              'chat_id': chat,
-                              'text': (
-                                  'Alhakimi100\n'
-                                  'TELEGRAM CONNECTION TEST\n'
-                                  'Connection successful\n'
-                                  'RSI-6 | Timeframe: 1H\n'
-                                  'LONG <= 5\n'
-                                  'SHORT >= 98\n'
-                                  'TEST ONLY - NOT A TRADE SIGNAL\n'
-                                  'Developer: AlHakimi'
-                              )
-                          })
-
-                          print(label, 'PASS')
-                          return True
-
-                      except Exception as e:
-                          print(label, 'FAIL', type(e).__name__)
-                          return False
-
-                  results = await asyncio.gather(
-                      send(personal, 'TELEGRAM_BOT', 'private'),
-                      send(vip, 'TELEGRAM_VIP', 'channel')
-                  )
-
-                  return all(results)
-
-          try:
-              ok = asyncio.run(main())
-          except Exception as e:
-              print('TELEGRAM_TEST_FAIL', type(e).__name__)
-              sys.exit(1)
-
-          if not ok:
-              sys.exit(1)
-
-          print('TELEGRAM_CONNECTION_PASS')
-          PY
-
-      - name: Live BingX scanner
-        if: ${{ inputs.mode != 'telegram_test' }}
+      - name: Market diagnostics only (no Telegram alerts)
+        if: ${{ inputs.mode == 'sample' || inputs.mode == 'market' || inputs.mode == 'stability' }}
         shell: bash
         env:
-          TELEGRAM_BOT_TOKEN: ${{ inputs.mode == 'telegram_live' && secrets.TELEGRAM_BOT_TOKEN || '' }}
-          TELEGRAM_CHAT_ID: ${{ inputs.mode == 'telegram_live' && secrets.TELEGRAM_CHAT_ID || '' }}
-          TELEGRAM_VIP_CHAT_ID: ${{ inputs.mode == 'telegram_live' && secrets.TELEGRAM_VIP_CHAT_ID || '' }}
-
+          TELEGRAM_BOT_TOKEN: ''
+          TELEGRAM_CHAT_ID: ''
+          TELEGRAM_VIP_CHAT_ID: ''
         run: |
           case "$TEST_MODE" in
-            sample)
-              export SCAN_SAMPLE=1
-              duration=3m
-              ;;
-            market)
-              export SCAN_SAMPLE=0
-              duration=20m
-              ;;
-            stability|telegram_live)
-              export SCAN_SAMPLE=0
-              duration=90m
-              ;;
-            *)
-              exit 2
-              ;;
+            sample) export SCAN_SAMPLE=1; duration=3m ;;
+            market) export SCAN_SAMPLE=0; duration=20m ;;
+            stability) export SCAN_SAMPLE=0; duration=90m ;;
+            *) exit 2 ;;
           esac
-
-          if [[ "$TEST_MODE" == telegram_live ]]; then
-            if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" || -z "$TELEGRAM_VIP_CHAT_ID" ]]; then
-              echo "FAIL: Missing Telegram secrets"
-              exit 1
-            fi
-            echo "TELEGRAM_LIVE_ENABLED"
-          fi
-
           set +e
           timeout --kill-after=20s "$duration" python -u scanner.py 2>&1 | tee scanner.log
           codes=("${PIPESTATUS[@]}")
           set -e
-
-          if [[ "${codes[1]}" != 0 ]]; then
-            exit 1
-          fi
-
+          [[ "${codes[1]}" == 0 ]] || exit 1
           if [[ "$TEST_MODE" == sample ]]; then
             [[ "${codes[0]}" == 0 ]] || exit 1
-            grep -q 'LIVE_GATE PASS' scanner.log || exit 1
           else
             [[ "${codes[0]}" == 124 ]] || exit 1
-
-            python - <<'PY'
+          fi
+          python - <<'PY'
           import re
           from pathlib import Path
-
           s = Path('scanner.log').read_text()
-
-          rows = re.findall(
-              r'PROGRESS ready=(\d+)/(\d+) quarantined=(\d+)',
-              s
-          )
-
+          rows = re.findall(r'PROGRESS ready=(\d+)/(\d+) quarantined=(\d+)', s)
           assert len(rows) >= 3, 'Missing progress samples'
-
-          for r, n, q in rows[-3:]:
-              r, n, q = map(int, (r, n, q))
-              assert n > q and r/(n-q) >= .95
-
-          assert 'LIVE_GATE PASS' in s
-
-          print('MARKET_COVERAGE_PASS')
-          print('RSI parity and rollover acceptance pending')
+          for r,n,q in rows[-3:]:
+              r,n,q = map(int,(r,n,q))
+              assert n > q and r/(n-q) >= .95, 'Coverage below 95%'
+          assert 'LIVE_GATE PASS' in s, 'No readiness gate'
+          audit = re.findall(r'RSI_AUDIT evaluations=(\d+) audits=(\d+) mismatch=(\d+)', s)
+          assert audit and int(audit[-1][0]) > 0 and int(audit[-1][1]) > 0
+          assert int(audit[-1][2]) == 0, 'Internal RSI mismatch'
+          assert 'RSI_MISMATCH' not in s
+          print('COVERAGE_AND_INTERNAL_RSI_PASS; external BingX chart parity pending')
+          for event in ('SIGNAL ', 'SENT ', 'TELEGRAM_ERROR ', 'TELEGRAM_RETRY ', 'ALERT_EXPIRED ', 'ROLLOVER ', 'BOUNDARY_READY ', 'LATE_CORRECTION ', 'REST_CORRECTION ', 'QUARANTINED '):
+              print(event.strip(), sum(event in x for x in s.splitlines()))
+          lat = [int(x) for x in re.findall(r'BOUNDARY_READY .*?delay_ms=(\d+)',s)]
+          if lat:
+              lat.sort()
+              print('BOUNDARY_READY observed count',len(lat),'p50_ms',lat[(len(lat)-1)//2],'max_ms',lat[-1])
+          else:
+              print('NO_LIVE_BOUNDARY_OBSERVED')
+          print('Live signal and delivery acceptance requires observed signals; no guarantee of zero missed signals')
           PY
-          fi
-
-          echo '--- Latest progress ---'
           grep 'PROGRESS ready=' scanner.log | tail -5
+          grep 'RSI_AUDIT' scanner.log | tail -5
 
-          echo '--- Telegram deliveries ---'
-          grep 'SENT ' scanner.log || true
-
-          echo '--- Telegram errors ---'
-          grep 'TELEGRAM_ERROR' scanner.log || true
-
-          echo '--- WebSocket statistics ---'
-          grep 'WS_STATS' scanner.log | tail -5
-
-          echo '--- WebSocket rollovers ---'
-          grep -c 'ROLLOVER ' scanner.log || true
-
-          echo '--- Quarantined contracts ---'
-          grep 'QUARANTINED ' scanner.log || true
-
-      - name: Upload scanner log
-        if: always()
+      - name: Upload temporary scanner log
+        if: ${{ always() && (inputs.mode == 'sample' || inputs.mode == 'market' || inputs.mode == 'stability') }}
         uses: actions/upload-artifact@v6
         with:
-          name: alhakimi100-${{ inputs.mode }}-log
+          name: alhakimi100-v1.2.1-${{ inputs.mode }}-log
           path: scanner.log
           if-no-files-found: ignore
+
+  deploy:
+    if: ${{ inputs.mode == 'deploy_24_7' }}
+    needs: scanner-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout trusted main
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Deploy service to existing private Linux host
+        shell: bash
+        env:
+          SSH_HOST: ${{ secrets.SCANNER_SSH_HOST }}
+          SSH_USER: ${{ secrets.SCANNER_SSH_USER }}
+          SSH_KEY: ${{ secrets.SCANNER_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SCANNER_SSH_KNOWN_HOSTS }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+          STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo 'Deploy only from main'; exit 1; }
+          [[ "$SSH_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$SSH_USER" != root ]] || { echo 'Set valid SSH host and non-root user'; exit 1; }
+          [[ -n "$SSH_KEY" && -n "$SSH_KNOWN_HOSTS" ]] || { echo 'Missing SSH secrets'; exit 1; }
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/payload"
+          printf '%s\n' "$SSH_KEY" > "$work/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$work/known_hosts"
+          cp scanner.py "$work/payload/scanner.py"
+          python - "$work/payload/scanner.env" <<'PY'
+          import os,re,sys
+          values = {k:os.environ[k].strip() for k in ('TELEGRAM_BOT_TOKEN','TELEGRAM_CHAT_ID','TELEGRAM_VIP_CHAT_ID','STRICT_BOUNDARY')}
+          patterns = {'TELEGRAM_BOT_TOKEN':r'\d+:[A-Za-z0-9_-]+','TELEGRAM_CHAT_ID':r'[1-9]\d*','TELEGRAM_VIP_CHAT_ID':r'-[1-9]\d*','STRICT_BOUNDARY':r'[01]'}
+          if not all(re.fullmatch(patterns[k],v) for k,v in values.items()):
+              sys.exit('Invalid Telegram secret format (values hidden)')
+          with open(sys.argv[1],'w') as f:
+              for k,v in values.items(): f.write(f'{k}={v}\n')
+          PY
+          cat > "$work/payload/alhakimi100.service" <<'SERVICE'
+          [Unit]
+          Description=Alhakimi100 RSI6 continuous scanner
+          After=network-online.target
+          StartLimitIntervalSec=0
+          [Service]
+          Type=simple
+          WorkingDirectory=%h/.local/share/alhakimi100
+          EnvironmentFile=%h/.config/alhakimi100/scanner.env
+          Environment=SCANNER_DB=%h/.local/share/alhakimi100/state.sqlite3
+          Environment=PYTHONUNBUFFERED=1
+          ExecStart=%h/.local/share/alhakimi100/venv/bin/python %h/.local/share/alhakimi100/scanner.py --continuous
+          Restart=always
+          RestartSec=15
+          TimeoutStopSec=30
+          UMask=0077
+          NoNewPrivileges=true
+          [Install]
+          WantedBy=default.target
+          SERVICE
+          cat > "$work/payload/deploy.sh" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          stage=$1
+          [[ $(id -u) != 0 ]] || { echo 'Use a dedicated non-root user'; exit 1; }
+          [[ $(loginctl show-user "$(id -un)" -p Linger --value) == yes ]] || { echo 'Enable user lingering on the host first'; exit 1; }
+          systemctl --user show-environment >/dev/null
+          app="$HOME/.local/share/alhakimi100"
+          conf="$HOME/.config/alhakimi100"
+          unit="$HOME/.config/systemd/user"
+          mkdir -p "$app" "$conf" "$unit"
+          chmod 700 "$app" "$conf"
+          if [[ ! -x "$app/venv/bin/python" ]]; then python3 -m venv "$app/venv"; fi
+          "$app/venv/bin/python" -m pip install 'aiohttp>=3.10,<4'
+          "$app/venv/bin/python" -m py_compile "$stage/scanner.py"
+          STRICT_BOUNDARY=0 "$app/venv/bin/python" "$stage/scanner.py" --self-test
+          STRICT_BOUNDARY=1 "$app/venv/bin/python" "$stage/scanner.py" --self-test
+          (
+            set -a
+            source "$stage/scanner.env"
+            set +a
+            "$app/venv/bin/python" "$stage/scanner.py" --telegram-check
+          )
+          # Stop the old service before replacing its code; keep its database intact.
+          if systemctl --user is-active --quiet alhakimi100.service; then
+            systemctl --user stop alhakimi100.service
+          fi
+          install -m 600 "$stage/scanner.py" "$app/scanner.py"
+          install -m 600 "$stage/scanner.env" "$conf/scanner.env"
+          install -m 600 "$stage/alhakimi100.service" "$unit/alhakimi100.service"
+          systemctl --user daemon-reload
+          systemctl --user enable alhakimi100.service
+          systemctl --user restart alhakimi100.service
+          sleep 5
+          systemctl --user is-active --quiet alhakimi100.service
+          echo 'SERVICE_STARTED; verify live readiness and delivery on host'
+          REMOTE
+          tar -C "$work/payload" -cf - . | ssh -T -i "$work/key" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$work/known_hosts" -o ConnectTimeout=20 \
+            "$SSH_USER@$SSH_HOST" \
+            'set -eu; umask 077; stage=$(mktemp -d); trap '\''rm -rf "$stage"'\'' EXIT; tar -xf - -C "$stage"; bash "$stage/deploy.sh" "$stage"'
