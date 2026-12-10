@@ -1,10 +1,9 @@
-"""Alhakimi100 V1.2 — BingX RSI-6 alerts; no order execution.
+"""Alhakimi100 V1.3 — BingX RSI-6 alerts; no order execution.
 Continuous mode requires a persistent Linux host and a private state directory.
 """
 import argparse
 import asyncio
 import gzip
-import hashlib
 import json
 import logging
 import math
@@ -23,8 +22,12 @@ import aiohttp
 
 API = 'https://open-api.bingx.com'
 WS = 'wss://open-api-swap.bingx.com/swap-market'
-VERSION = '1.2'
+VERSION = '1.3'
 H = 3_600_000
+LONG_MAX, SHORT_MIN = 3.6, 98.0
+BTC_PERIOD = 6*H
+BTC_FRESH_MS = 15_000
+BTC_TOPIC = 'BTC-USDT@kline_6h'
 TZ = timezone(timedelta(hours=3))
 HISTORY, MIN_HISTORY, MIN_AGE_DAYS, GROUP = 250, 100, 7, 25
 FRESH_MS, BOUNDARY_GRACE_MS = 90_000, 3000
@@ -45,6 +48,49 @@ def hour():
 
 def clock(ms):
     return datetime.fromtimestamp(ms/1000, TZ).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+
+
+def short_clock(ms):
+    return datetime.fromtimestamp(ms/1000, TZ).strftime('%H:%M:%S.%f')[:-3]
+
+
+def candle_clock(ms):
+    return datetime.fromtimestamp(ms/1000, TZ).strftime('%I:%M %p')
+
+
+def minutes(ms):
+    return f'{max(0,ms)/60_000:.5f} minutes'
+
+
+def format_alert(s,t,d,p,stamp,volume,btc_arrow):
+    # Snapshot of BTC direction at detection, not at eventual dispatch.
+    title = 'BingX (VIP trading coins)' + (' '+btc_arrow if btc_arrow else '')
+    vol = 'N/A' if volume is None or not math.isfinite(volume) or volume < 0 else f'{volume:,.2f} USDT'
+    emoji = '🟢' if d == 'LONG' else '🔴'
+    return (f'{title}\n\nCoin: {s}\nTimeframe: 1H\nSignal: {d} {emoji}\n\n'
+            f'Price: {p:.15g} USDT\nSignal detected: {short_clock(stamp)}\n'
+            'Telegram sent: Pending\nDelay: Pending\n\n'
+            f'Volume: 24h Volume {vol}\nAlert Delay: Pending\n'
+            f'Candle time: {candle_clock(t)}\n\nDeveloper: AlHakimi🥇')
+
+
+def timing_fields(text,dispatch_ms,accepted_ms=None,stamp=None):
+    # Keep V1.2 queued text compatible with restored state. New text has
+    # named placeholders, never guessed acceptance time. No change to schema.
+    if 'Telegram sent: Pending\nDelay: Pending' not in text:
+        result = text+f'\nDispatch delay: {dispatch_ms} ms'
+        if dispatch_ms > 5000:
+            result += '\nDelayed delivery — check current market before use.'
+        if accepted_ms is not None:
+            result += f'\nTelegram accepted: {clock(accepted_ms)}\nDelay: {max(0,accepted_ms-stamp)} ms'
+        return result
+    result = text.replace('Alert Delay: Pending',f'Alert Delay: {minutes(dispatch_ms)}',1)
+    if accepted_ms is not None:
+        result = result.replace('Telegram sent: Pending\nDelay: Pending',
+            f'Telegram sent: {short_clock(accepted_ms)}\nDelay: {minutes(accepted_ms-stamp)}',1)
+    if dispatch_ms > 5000 or (accepted_ms is not None and accepted_ms-stamp > 5000):
+        result += '\nDelayed delivery — check current market before use.'
+    return result
 
 
 def positive(v):
@@ -68,6 +114,57 @@ def parse_klines(data):
     if not rows or any(t <= 0 or t % H for t,_ in rows):
         raise ValueError('unaligned kline')
     return sorted(rows)
+
+
+@dataclass
+class BTCTrend:
+    # Independent, optional live 6H candle. Never blocks or gates RSI signals.
+    candle: int = 0
+    opening: float = 0.0
+    closing: float = 0.0
+    received: int = 0
+    event: int = 0
+
+    def update(self,frame,received):
+        if frame.get('dataType') != BTC_TOPIC:
+            return False
+        event = int(frame.get('ts') or 0)
+        if event and (event < self.event or event > received+5000 or received-event > BTC_FRESH_MS):
+            return False
+        data = frame['data']
+        if isinstance(data,list):
+            items = [(k,('T','t')) for k in data]
+        elif isinstance(data,dict) and isinstance(data.get('K'),dict):
+            items = [(data['K'],('t',))]
+        elif isinstance(data,dict):
+            items = [(data,('t','T'))]
+        else:
+            raise ValueError('unknown BTC 6H kline envelope')
+        candidates = []
+        for k,keys in items:
+            for key in keys:
+                if key not in k:
+                    continue
+                t = int(k[key])
+                # BingX supplies the opening timestamp. Ignore closed candles,
+                # future candles and close-time fields, even during rollover.
+                if t > 0 and t % H == 0 and t <= received < t+BTC_PERIOD:
+                    candidates.append((t,positive(k['o']),positive(k['c'])))
+                    break
+        if not candidates:
+            return False
+        t,o,c = max(candidates,key=lambda row:row[0])
+        if t < self.candle:
+            return False
+        self.candle,self.opening,self.closing,self.received = t,o,c,received
+        self.event = max(self.event,event)
+        return True
+
+    def arrow(self,stamp):
+        if not (self.candle > 0 and self.candle <= stamp < self.candle+BTC_PERIOD and
+                0 <= stamp-self.received <= BTC_FRESH_MS):
+            return ''
+        return '⏫' if self.closing > self.opening else '⏬' if self.closing < self.opening else ''
 
 
 def advance(g, l, old, new):
@@ -109,7 +206,7 @@ def reference_rsi(prices):
 
 
 def direction(v):
-    return 'LONG' if v <= 5 else 'SHORT' if v >= 98 else None
+    return 'LONG' if v <= LONG_MAX else 'SHORT' if v >= SHORT_MIN else None
 
 
 def valid_rows(rows, last=None):
@@ -269,6 +366,7 @@ class Scanner:
     def __init__(self,session,store,continuous=False):
         self.http,self.store,self.continuous = session,store,continuous
         self.states,self.vol = {},{}
+        self.btc = BTCTrend()
         self.jobs = asyncio.PriorityQueue()
         self.serial = 0
         self.rest_lock = asyncio.Lock()
@@ -465,19 +563,19 @@ class Scanner:
         # Periodic independent numeric checks, plus every threshold candidate.
         d = direction(v)
         candidate = d is not None and (t,d) not in st.sent
-        if candidate or min(abs(v-5),abs(v-98)) < 1e-10 or now_ms()-st.audited_at >= 60_000:
+        if candidate or min(abs(v-LONG_MAX),abs(v-SHORT_MIN)) < 1e-10 or now_ms()-st.audited_at >= 60_000:
             ref = reference_rsi([x[1] for x in st.rows]+[p])
             err = abs(ref-v)
             self.stats['rsi_audits'] += 1
             st.audited_at = now_ms()
-            if err > 1e-7 or (direction(ref) != d and min(abs(v-5),abs(v-98)) > 1e-10):
+            if err > 1e-7 or (direction(ref) != d and min(abs(v-LONG_MAX),abs(v-SHORT_MIN)) > 1e-10):
                 self.stats['rsi_mismatch'] += 1
                 st.ready = False
                 self.store.invalidate(s)
                 self.schedule(s)
                 log.error('RSI_MISMATCH %s error=%.10g',s,err)
                 return
-            if min(abs(v-5),abs(v-98)) < 1e-10:
+            if min(abs(v-LONG_MAX),abs(v-SHORT_MIN)) < 1e-10:
                 v = ref
                 d = direction(v)
         if not d:
@@ -487,16 +585,7 @@ class Scanner:
         if (t,d) in st.sent:
             return
         stamp = now_ms()
-        volume = self.vol.get(s)
-        vol = 'N/A' if volume is None else f'{volume:,.2f} USDT'
-        emoji = '🟢' if d == 'LONG' else '🔴'
-        key = f'{s}:{t}:{d}'
-        short_id = hashlib.sha256(key.encode()).hexdigest()[:16]
-        text = (f'BingX (VIP trading coins)\nCoin: {s}\nTimeframe: 1H\n'
-                f'Signal: {d} {emoji}\nPrice: {p:.15g} USDT\nRSI-6: {v:.8f}\n'
-                f'Signal detected: {clock(stamp)}\n24h Volume: {vol}\n'
-                f'Candle time: {clock(t)}\nCandle status: Live\nBase: {st.source}\n'
-                f'Alert ID: {short_id}\nDeveloper: AlHakimi')
+        text = format_alert(s,t,d,p,stamp,self.vol.get(s),self.btc.arrow(stamp))
         inserted = self.store.add(s,t,d,stamp,text,self.chats)
         st.sent.add((t,d))
         if inserted:
@@ -674,6 +763,57 @@ class Scanner:
             await asyncio.sleep(delay)
             delay = min(30,delay*2)
 
+    async def btc_socket(self):
+        # Own socket; a rejected subscription or disconnect cannot reset the
+        # hourly scanner's sockets, and no extra REST quota is consumed.
+        backoff = 1
+        while True:
+            self.btc = BTCTrend()
+            try:
+                async with self.http.ws_connect(WS,heartbeat=25,max_msg_size=1024*1024) as ws:
+                    await ws.send_json({'id':uuid.uuid4().hex,'reqType':'sub','dataType':BTC_TOPIC})
+                    last_market = time.monotonic()
+                    while True:
+                        m = await asyncio.wait_for(ws.receive(),timeout=45)
+                        if m.type == aiohttp.WSMsgType.BINARY:
+                            raw = gzip.decompress(m.data).decode() if m.data[:2] == b'\x1f\x8b' else m.data.decode()
+                        elif m.type == aiohttp.WSMsgType.TEXT:
+                            raw = m.data
+                        else:
+                            break
+                        if raw.strip() == 'Ping':
+                            await ws.send_str('Pong')
+                        else:
+                            try:
+                                x = json.loads(raw)
+                                if not isinstance(x,dict):
+                                    raise ValueError('non-object')
+                                if str(x.get('code',0)) != '0':
+                                    raise RuntimeError('BTC 6H subscription rejected')
+                                if not x.get('data'):
+                                    if time.monotonic()-last_market > 45:
+                                        raise RuntimeError('No current BTC 6H data for 45s')
+                                    continue
+                                previous = self.btc.candle
+                                if self.btc.update(x,now_ms()):
+                                    last_market = time.monotonic()
+                                    backoff = 1
+                                    if self.btc.candle != previous:
+                                        log.info('BTC_6H_READY candle=%s open=%s close=%s',clock(self.btc.candle),self.btc.opening,self.btc.closing)
+                            except (ValueError,KeyError,TypeError,AttributeError,OverflowError) as e:
+                                self.stats['btc_bad'] += 1
+                                if self.stats['btc_bad'] <= 5:
+                                    log.warning('BTC_6H_BAD_FRAME type=%s',type(e).__name__)
+                        if time.monotonic()-last_market > 45:
+                            raise RuntimeError('No current BTC 6H data for 45s')
+            except (aiohttp.ClientError,asyncio.TimeoutError,RuntimeError,ValueError,OSError,EOFError) as e:
+                self.stats['btc_reconnect'] += 1
+                log.warning('BTC_6H_RECONNECT type=%s',type(e).__name__)
+            finally:
+                self.btc = BTCTrend()
+            await asyncio.sleep(backoff)
+            backoff = min(30,backoff*2)
+
     async def ticker(self):
         while True:
             try:
@@ -710,8 +850,8 @@ class Scanner:
                     raise RuntimeError('VIP posting permission missing')
             if send:
                 await self.tg('sendMessage',{'chat_id':chat,'text':
-                    'Alhakimi100 V1.2\nTELEGRAM CONNECTION TEST\nRSI-6 | Timeframe: 1H\n'
-                    'LONG <= 5\nSHORT >= 98\nTEST ONLY - NOT A TRADE SIGNAL\nDeveloper: AlHakimi'})
+                    f'Alhakimi100 V{VERSION}\nTELEGRAM CONNECTION TEST\nRSI-6 | Timeframe: 1H\n'
+                    f'LONG <= {LONG_MAX:g}\nSHORT >= {SHORT_MIN:g}\nTEST ONLY - NOT A TRADE SIGNAL\nDeveloper: AlHakimi🥇'})
             log.info('TELEGRAM_%s PASS',label)
         await asyncio.gather(*(check(k,v) for k,v in self.chats.items()))
         log.info('TELEGRAM_CONNECTION_PASS')
@@ -736,9 +876,7 @@ class Scanner:
             start = time.monotonic_ns()
             try:
                 delay = max(0,now_ms()-stamp)
-                message = text+f'\nDispatch delay: {delay} ms'
-                if delay > 5000:
-                    message += '\nDelayed delivery — check current market before use.'
+                message = timing_fields(text,delay)
                 result = await self.tg('sendMessage',{'chat_id':chat,'text':message})
             except (TelegramError,aiohttp.ClientError,asyncio.TimeoutError) as e:
                 code = e.code if isinstance(e,TelegramError) else 0
@@ -761,7 +899,7 @@ class Scanner:
             # Never re-send the original if editing the timing fields fails.
             try:
                 await self.tg('editMessageText',{'chat_id':chat,'message_id':result['message_id'],
-                    'text':message+f'\nTelegram accepted: {clock(accepted)}\nDelay: {max(0,accepted-stamp)} ms'})
+                    'text':timing_fields(text,delay,accepted,stamp)})
             except (TelegramError,aiohttp.ClientError,asyncio.TimeoutError,KeyError) as e:
                 log.warning('TELEGRAM_EDIT_ERROR destination=%s type=%s',label,type(e).__name__)
                 if getattr(e,'code',0) == 429:
@@ -792,6 +930,9 @@ class Scanner:
                          ready,len(self.states),q,self.stats['detected'],self.stats['delivered'],self.jobs.qsize(),self.store.pending())
                 log.info('WS_STATS frames=%d ack=%d kline_list=%d kline_dict=%d trade=%d bad=%d unknown=%d reconnect=%d rejected=%d eligible=%d',
                          *(self.stats[k] for k in ('frames','ack','kline_list','kline_dict','trade','bad','unknown','reconnect','rejected')),eligible)
+                log.info('BTC_6H_STATUS arrow=%s candle=%s age_ms=%s reconnect=%d bad=%d',
+                         self.btc.arrow(now_ms()) or 'NONE',clock(self.btc.candle) if self.btc.candle else 'N/A',
+                         now_ms()-self.btc.received if self.btc.received else 'N/A',self.stats['btc_reconnect'],self.stats['btc_bad'])
                 log.info('RSI_AUDIT evaluations=%d audits=%d mismatch=%d min=%.8f max=%.8f threshold_hits=%d long=%d short=%d ws_roll=%d rest_history=%d corrections=%d',
                          self.stats['rsi_evaluations'],self.stats['rsi_audits'],self.stats['rsi_mismatch'],
                          self.rsi_min if self.stats['rsi_evaluations'] else float('nan'),
@@ -849,7 +990,8 @@ class Scanner:
             critical.append(asyncio.create_task(self.refresh()))
         sockets = [asyncio.create_task(self.socket(syms[i:i+GROUP])) for i in range(0,len(syms),GROUP)]
         # An all-quarantined socket can finish normally; critical worker exit cannot.
-        watched = set(critical+sockets+[stop_task])
+        btc_task = asyncio.create_task(self.btc_socket())
+        watched = set(critical+sockets+[stop_task,btc_task])
         try:
             while watched:
                 done,_ = await asyncio.wait(watched,return_when=asyncio.FIRST_COMPLETED)
@@ -857,6 +999,17 @@ class Scanner:
                     watched.discard(task)
                     if task == stop_task:
                         return
+                    if task == btc_task:
+                        # An unexpected optional-worker failure is visible but
+                        # cannot abort the scanner or invent a BTC direction.
+                        self.btc = BTCTrend()
+                        try:
+                            task.result()
+                        except Exception as e:
+                            log.error('BTC_6H_WORKER_EXIT type=%s',type(e).__name__)
+                        else:
+                            log.warning('BTC_6H_WORKER_EXIT normal=1')
+                        continue
                     task.result()
                     if task == monitor and SAMPLE:
                         return
@@ -865,9 +1018,9 @@ class Scanner:
         finally:
             for handle in self.retry_handles:
                 handle.cancel()
-            for task in critical+sockets+[stop_task]:
+            for task in critical+sockets+[stop_task,btc_task]:
                 task.cancel()
-            await asyncio.gather(*critical,*sockets,stop_task,return_exceptions=True)
+            await asyncio.gather(*critical,*sockets,stop_task,btc_task,return_exceptions=True)
 
 
 def self_test():
@@ -878,9 +1031,41 @@ def self_test():
     down = [(a,2000-b) for a,b in up]
     flat = [(a,5.) for a,b in up]
     assert rsi(*seed(up)) == 100 and rsi(*seed(down)) == 0 and rsi(*seed(flat)) == 50
-    assert [direction(v) for v in (4.999,5,5.001,97.999,98,98.001)] == ['LONG','LONG',None,None,'SHORT','SHORT']
+    assert [direction(v) for v in (3.599,3.6,3.601,97.999,98,98.001)] == ['LONG','LONG',None,None,'SHORT','SHORT']
     assert parse_klines([{'T':t,'c':'123'}]) == [(t,123.)]
     assert parse_klines({'K':{'t':t,'T':t+H-1,'c':'123'}}) == [(t,123.)]
+    assert direction(0) == 'LONG' and direction(100) == 'SHORT' and direction(5) is None
+    btc = BTCTrend()
+    b = (t//BTC_PERIOD)*BTC_PERIOD
+    def btc_frame(o,c,when=b,nested=False,event=b+1000):
+        k = {'o':str(o),'c':str(c)}
+        if nested:
+            k.update(t=when,T=when+BTC_PERIOD-1)
+            data = {'K':k}
+        else:
+            k['T'] = when
+            data = [k]
+        return {'dataType':BTC_TOPIC,'ts':event,'data':data}
+    assert btc.update(btc_frame(100,101),b+1000) and btc.arrow(b+1000) == '⏫'
+    assert btc.arrow(b+1000+BTC_FRESH_MS+1) == ''
+    assert not btc.update(btc_frame(100,99,event=b+999),b+2000)
+    assert btc.update(btc_frame(100,99,nested=True,event=b+2000),b+2000) and btc.arrow(b+2000) == '⏬'
+    assert btc.update(btc_frame(100,100,event=b+3000),b+3000) and btc.arrow(b+3000) == ''
+    assert not btc.update(btc_frame(100,101,when=b-BTC_PERIOD,event=b+4000),b+4000)
+    assert btc.arrow(b+BTC_PERIOD) == ''
+    assert btc.update(btc_frame(100,101,when=b+BTC_PERIOD,event=b+BTC_PERIOD+1),b+BTC_PERIOD+1)
+    assert btc.arrow(b+BTC_PERIOD+1) == '⏫'
+    for d in ('LONG','SHORT'):
+        for arrow in ('⏫','⏬',''):
+            msg = format_alert('CORE-USDT',t,d,.006696,t+1000,181110.18,arrow)
+            assert msg.splitlines()[0] == 'BingX (VIP trading coins)'+(' '+arrow if arrow else '')
+            assert f'Signal: {d}' in msg and 'Timeframe: 1H' in msg
+            assert 'Volume: 24h Volume 181,110.18 USDT' in msg and msg.endswith('Developer: AlHakimi🥇')
+            pending = timing_fields(msg,764)
+            assert 'Telegram sent: Pending' in pending and 'Alert Delay: 0.01273 minutes' in pending
+            final = timing_fields(msg,764,t+2050,t+1000)
+            assert 'Pending' not in final and 'Delay: 0.01750 minutes' in final
+    assert 'Telegram accepted:' in timing_fields('legacy text',1,t+2,t)
     rng = random.Random(17)
     for _ in range(100):
         prices = [rng.uniform(1,100) for _ in range(251)]
@@ -944,15 +1129,22 @@ def self_test():
         sc.chats = {'BOT':'1','VIP':'-1001'}
         sc.wake = {k:asyncio.Event() for k in sc.chats}
         now = now_ms()
-        assert store.add('TEST-USDT',hour(),'LONG',now,'test',sc.chats)
+        test_msg = format_alert('TEST-USDT',hour(),'LONG',1.,now,10.,'⏫')
+        assert store.add('TEST-USDT',hour(),'LONG',now,test_msg,sc.chats)
         seen = asyncio.Event()
         release = asyncio.Event()
+        edits = []
         async def fake(method,payload):
             if method == 'sendMessage':
                 if payload['chat_id'] == '1':
                     await release.wait()
                     raise TelegramError(403)
+                assert 'Telegram sent: Pending' in payload['text']
                 seen.set()
+            elif method == 'editMessageText':
+                assert 'Pending' not in payload['text']
+                edits.append(payload['chat_id'])
+                raise TelegramError(400) # Editing failure must not re-send.
             return {'message_id':1}
         sc.tg = fake
         tasks = [asyncio.create_task(sc.sender(k,v)) for k,v in sc.chats.items()]
@@ -964,6 +1156,7 @@ def self_test():
             release.set()
             await asyncio.sleep(.01)
             assert sc.stats['telegram_failed'] == 1 and store.pending() == 0
+            assert edits == ['-1001'] and sc.stats['delivered'] == 1
             assert store.add('OLD-USDT',hour(),'SHORT',now-600_000,'old',sc.chats)
             assert store.prune(300_000) == 2
         finally:
@@ -972,7 +1165,7 @@ def self_test():
             await asyncio.gather(*tasks,return_exceptions=True)
             store.close()
     asyncio.run(test_senders())
-    print('SELF_TEST PASS: RSI reference, thresholds, rollover, late correction, SQLite restore, outbox, lock, independent destinations, expiry')
+    print('SELF_TEST PASS: RSI reference, thresholds, rollover, late correction, SQLite restore, outbox, lock, independent destinations, expiry, BTC 6H, alert layout and timing, edit failure')
 
 
 async def main(args):
